@@ -1,0 +1,11 @@
+data/
+runs/
+outputs/
+weights/*.pt
+*.pt
+!weights/.gitkeep
+__pycache__/
+.venv/
+venv/
+.ipynb_checkpoints/
+.gradio/
