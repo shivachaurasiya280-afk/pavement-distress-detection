@@ -6,11 +6,19 @@ Usage:
 
 Dataset: https://github.com/sekilab/RoadDamageDetector
 Mirror : https://figshare.com/articles/dataset/21431547
-If a link fails (403/404), download the zip manually from one of the pages above,
+The original S3 links now often return 403. When S3 fails, the script falls back to the
+figshare mirror. Figshare only has ONE combined 13 GB zip (RDD2022_released_through_CRDDC2022.zip)
+that contains one zip per country (RDD2022/India.zip, ...). Those inner zips are "stored"
+(not compressed), so we read the outer zip's directory with HTTP Range requests and download
+only the byte range of the country zip we need (India = ~0.5 GB, not 13 GB).
+If everything fails, download the zip manually from one of the pages above,
 put it in data/raw/ and run this script again with --skip-download.
 """
 import argparse
+import io
+import struct
 import sys
+import time
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -52,6 +60,91 @@ def download(url: str, dest: Path) -> bool:
         return False
 
 
+# figshare article 21431547, file id 38030910: one zip with RDD2022/<Country>.zip inside
+FIGSHARE_URL = "https://ndownloader.figshare.com/files/38030910"
+FIGSHARE = {name: f"RDD2022/{name}.zip" for name in COUNTRIES}  # country -> member in big zip
+
+
+def _range(url: str, start: int, end: int) -> bytes:
+    for attempt in range(6):
+        try:
+            req = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end}"})
+            with urllib.request.urlopen(req, timeout=120) as r:
+                return r.read()
+        except Exception as e:  # noqa: BLE001
+            print(f"\n  retry {attempt + 1}: {e}")
+            time.sleep(2 ** attempt)
+    raise RuntimeError(f"range request failed: {url}")
+
+
+class _HttpFile(io.RawIOBase):
+    """Read-only seekable file over HTTP Range requests (enough for zipfile)."""
+
+    def __init__(self, url: str):
+        self.url, self.pos, self.buf_start, self.buf = url, 0, -1, b""
+        req = urllib.request.Request(url, headers={"Range": "bytes=0-0"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            self.size = int(r.headers["Content-Range"].split("/")[1])
+
+    def seekable(self): return True
+    def readable(self): return True
+    def tell(self): return self.pos
+
+    def seek(self, off, whence=0):
+        self.pos = {0: off, 1: self.pos + off, 2: self.size + off}[whence]
+        return self.pos
+
+    def read(self, n=-1):
+        if n is None or n < 0:
+            n = self.size - self.pos
+        n = min(n, self.size - self.pos)
+        out = bytearray()
+        while n > 0:
+            if not (self.buf_start <= self.pos < self.buf_start + len(self.buf)):
+                end = min(self.size, self.pos + max(1 << 20, n)) - 1
+                self.buf_start, self.buf = self.pos, _range(self.url, self.pos, end)
+            i = self.pos - self.buf_start
+            piece = self.buf[i:i + n]
+            out += piece
+            self.pos += len(piece)
+            n -= len(piece)
+        return bytes(out)
+
+    def readinto(self, b):
+        d = self.read(len(b))
+        b[:len(d)] = d
+        return len(d)
+
+
+def download_from_figshare(country: str, dest: Path) -> bool:
+    """Copy RDD2022/<country>.zip out of the big figshare zip using byte ranges."""
+    print(f"  trying figshare mirror ({FIGSHARE[country]} inside the 13 GB zip)")
+    tmp = dest.with_suffix(".part")
+    try:
+        f = _HttpFile(FIGSHARE_URL)
+        info = zipfile.ZipFile(f).getinfo(FIGSHARE[country])
+        if info.compress_type != zipfile.ZIP_STORED:
+            raise RuntimeError("inner zip is compressed; cannot range-copy it")
+        header = _range(FIGSHARE_URL, info.header_offset, info.header_offset + 29)
+        name_len, extra_len = struct.unpack("<HH", header[26:30])
+        start = info.header_offset + 30 + name_len + extra_len
+        total, chunk, done = info.compress_size, 16 << 20, 0
+        with open(tmp, "wb") as out:
+            while done < total:
+                end = start + min(done + chunk, total) - 1
+                out.write(_range(FIGSHARE_URL, start + done, end))
+                done = min(done + chunk, total)
+                sys.stdout.write(f"\r  {done * 100 / total:5.1f}%  ({done >> 20} / {total >> 20} MB)")
+                sys.stdout.flush()
+        tmp.rename(dest)
+        print()
+        return True
+    except Exception as e:  # noqa: BLE001
+        print(f"\n  figshare FAILED: {e}")
+        tmp.unlink(missing_ok=True)
+        return False
+
+
 def extract(zip_path: Path, out_dir: Path):
     print(f"  extracting {zip_path.name} -> {out_dir}")
     with zipfile.ZipFile(zip_path) as zf:
@@ -86,7 +179,8 @@ def main():
             sys.exit(f"Unknown country '{name}'. Choose from {list(COUNTRIES)}")
         print(f"[{name}]")
         zp = raw / COUNTRIES[name]
-        if not args.skip_download and not download(BASE + COUNTRIES[name], zp):
+        if not args.skip_download and not (download(BASE + COUNTRIES[name], zp)
+                                           or download_from_figshare(name, zp)):
             failed.append(name)
             continue
         if zp.exists():
